@@ -1,224 +1,60 @@
-# Parallel Log Analysis using MPI
+# Parallel Log Analysis with MPI
 
-A high-performance parallel log analysis system developed in C using the Message Passing Interface (MPI) to efficiently detect malicious activities from large cybersecurity log datasets. The project utilizes the UNSW-NB15 dataset and demonstrates distributed log processing, attack detection, collective MPI communication, and performance evaluation between serial and parallel implementations.
+A C program that splits a network attack log between several processes, counts three attack types, and lists the source addresses behind them. It runs the same job on one process first, then checks that both answers match.
 
----
+Made for the Parallel and Distributed Computing course at FAST-NUCES Islamabad, using the [UNSW-NB15](https://research.unsw.edu.au/projects/unsw-nb15-dataset) ground truth file.
 
-## Overview
+## How it works
 
-Modern enterprise systems generate massive volumes of security logs that are difficult to analyze sequentially. This project accelerates cybersecurity log analysis by distributing the workload across multiple MPI processes. Each process analyzes a portion of the dataset independently before combining results to detect distributed attacks and generate a comprehensive security report.
+1. Process 0 reads the file and sends each process an equal share of the rows (`MPI_Scatterv`).
+2. Each process counts Backdoor, DoS and Reconnaissance rows and collects source IPs.
+3. The counts and a checksum are added up (`MPI_Reduce`, `MPI_Allreduce`).
+4. Process 0 merges the IP lists and removes repeats (`MPI_Gatherv`), then shares the result (`MPI_Bcast`).
+5. Totals and checksum are compared with the one-process run. The program exits with an error if they differ.
 
-The implementation showcases practical applications of High Performance Computing (HPC) in cybersecurity by leveraging collective MPI operations for scalable log analysis.
+## Run it
 
----
-
-## Features
-
-- Parallel log analysis using MPI
-- Serial implementation for performance comparison
-- Detection of Backdoor attacks
-- Detection of Denial-of-Service (DoS) attacks
-- Detection of Reconnaissance attacks
-- Distributed attack detection across multiple processes
-- Suspicious IP address extraction
-- Duplicate IP removal
-- Checksum validation for processed log segments
-- Performance benchmarking using MPI timers
-- CSV parsing without external libraries
-
----
-
-## Technologies Used
-
-- C
-- MPI (Message Passing Interface)
-- OpenMPI / MPICH
-- High Performance Computing (HPC)
-- Parallel Computing
-- Cybersecurity
-- CSV Processing
-
----
-
-## Dataset
-
-The project uses the **UNSW-NB15** cybersecurity dataset, which contains modern network traffic with both normal and malicious activities.
-
-Dataset:
-https://research.unsw.edu.au/projects/unsw-nb15-dataset
-
-Attack categories analyzed include:
-
-- Backdoor
-- DoS
-- Reconnaissance
-
----
-
-## MPI Concepts Implemented
-
-The project demonstrates several MPI collective communication techniques:
-
-| MPI Function | Purpose |
-|--------------|---------|
-| MPI_Init | Initialize MPI environment |
-| MPI_Comm_rank | Get process rank |
-| MPI_Comm_size | Get total processes |
-| MPI_Bcast | Broadcast global information |
-| MPI_Scatterv | Distribute dataset chunks |
-| MPI_Gather | Collect local statistics |
-| MPI_Gatherv | Collect suspicious IP addresses |
-| MPI_Reduce | Aggregate attack counts and checksums |
-| MPI_Allreduce | Detect distributed attacks |
-| MPI_Barrier | Synchronize processes |
-| MPI_Wtime | Performance measurement |
-| MPI_Finalize | Terminate MPI environment |
-
----
-
-## Project Workflow
-
-1. Execute a serial baseline analysis.
-2. Read the UNSW-NB15 dataset.
-3. Divide the dataset among MPI processes.
-4. Each process scans its assigned records.
-5. Detect malicious activities locally.
-6. Calculate local checksum.
-7. Aggregate attack counts using MPI_Reduce.
-8. Detect distributed attacks using MPI_Allreduce.
-9. Gather suspicious IP addresses.
-10. Remove duplicate IPs.
-11. Broadcast the final suspicious IP list.
-12. Display execution statistics and performance results.
-
----
-
-## Attack Detection
-
-The analyzer identifies three major attack categories:
-
-### Backdoor
-Detects malicious backdoor activity that allows unauthorized system access.
-
-### Denial of Service (DoS)
-Detects attacks intended to overwhelm network services and deny legitimate access.
-
-### Reconnaissance
-Detects scanning and information-gathering activities performed before launching attacks.
-
----
-
-## Performance Analysis
-
-The project compares:
-
-- Serial execution time
-- Parallel execution time
-- Speedup achieved using MPI
-- Distributed processing efficiency
-- Communication overhead
-
-Performance measurements are obtained using `MPI_Wtime()`.
-
----
-
-## Output
-
-The application reports:
-
-- Total processed log entries
-- Number of Backdoor attacks
-- Number of DoS attacks
-- Number of Reconnaissance attacks
-- Total malicious events detected
-- Global checksum validation
-- Number of suspicious IP addresses
-- Sample suspicious IPs
-- Distributed attack alerts
-- Serial execution time
-- Parallel execution time
-
----
-
-## Project Structure
-
-```
-.
-├── i221622_i227439_Project.c
-└── README.md
-```
-
----
-
-## Compilation
-
-Compile using:
+On Ubuntu:
 
 ```bash
-mpicc i221622_i227439_Project.c -o log_analyzer
+sudo apt install openmpi-bin libopenmpi-dev make
+git clone https://github.com/mueedmak/parallel-log-analysis-mpi.git
+cd parallel-log-analysis-mpi
+make
+python3 make_sample.py sample.csv 400000
+mpirun -np 4 ./log_analysis sample.csv
 ```
 
----
+`make_sample.py` writes made-up rows in the same layout, so you can try it without the dataset. For real data, download `NUSW-NB15_GT.csv` from UNSW and pass its path instead. If your machine has fewer than four cores, add `--oversubscribe`.
 
-## Execution
+## Sample output
 
-Linux
+From the [GitHub test run](../../actions), with 400,000 made-up rows and 4 processes:
 
-```bash
-mpirun -np 4 ./log_analyzer
+```text
+  Total lines processed : 400000
+  Backdoor events       : 7966
+  DoS events            : 39910
+  Reconnaissance events : 31890
+  Total attacks found   : 79766
+  Global checksum       : 2566134775
+  Unique suspicious IPs : 4
+
+[Validation] Parallel totals and checksum MATCH the serial run.
+[Timing] serial / parallel = 0.22
 ```
 
-Windows
+## The parallel version is slower here, and why
 
-```bash
-mpiexec -n 4 log_analyzer.exe
-```
+In that run, one process took 0.12 s and four took 0.56 s. Counting words in a row is very quick, so most of the time goes on reading the file in process 0 and copying rows to the others. Each row is also padded to 1,024 bytes before it is sent.
 
-Using a custom dataset
+Splitting the work pays off when each row needs more work, or when each process reads its own part of the file (`MPI_File_read_at`). That would be the next change to make.
 
-```bash
-mpirun -np 4 ./log_analyzer dataset.csv
-```
+## Limits
 
----
+- It counts the labels already in the dataset. It does not detect attacks in raw traffic.
+- The whole file has to fit in process 0's memory.
 
-## Learning Outcomes
+## Team
 
-- Parallel programming with MPI
-- Distributed data processing
-- Collective communication techniques
-- High Performance Computing concepts
-- Cybersecurity log analysis
-- Distributed attack detection
-- Performance benchmarking
-- Scalable software design
-
----
-
-## Future Improvements
-
-- Support additional attack categories
-- Real-time log monitoring
-- Dynamic workload balancing
-- Multi-file parallel processing
-- Graphical dashboard
-- Distributed storage support
-- Advanced anomaly detection using Machine Learning
-
----
-
-## Author
-
-**Abdul Mueed Malik**
-
-BS Cyber Security
-
-FAST – National University of Computer and Emerging Sciences
-
-Islamabad Campus
-
----
-
-## License
-
-This project was developed for educational purposes as part of the **Parallel and Distributed Computing (PDC)** course.
+Abdul Mueed Malik and Syed Inshal.
