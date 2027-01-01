@@ -1,0 +1,22 @@
+name: build and test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq openmpi-bin libopenmpi-dev
+      - run: make
+      - run: python3 make_sample.py sample.csv 400000 | tee expected.txt
+      - name: Run with 1, 2, 3 and 4 processes
+        run: |
+          for n in 1 2 3 4; do
+            mpirun --oversubscribe -np $n ./log_analysis sample.csv | tee run$n.txt
+            for c in Backdoor DoS Reconnaissance; do
+              want=$(grep "^$c:" expected.txt | cut -d' ' -f2)
+              got=$(grep "^  $c events" run$n.txt | awk '{print $NF}')
+              [ "$want" = "$got" ] || { echo "$c: expected $want, got $got"; exit 1; }
+            done
+          done

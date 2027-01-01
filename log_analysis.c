@@ -6,11 +6,10 @@
 #include <ctype.h>
 
 // tuneable constants 
-#define MAX_LINE_LEN     512    // max bytes in one CSV row            
+#define MAX_LINE_LEN     1024   // max bytes in one CSV row            
 #define MAX_IP_LEN         64    // max length of an IP string          
-#define MAX_SUSPICIOUS    500    // max suspicious IPs per process       
+#define MAX_SUSPICIOUS    500    // max different suspicious IPs per process
 #define MAX_TOTAL_IPS    4000    // max IPs collected at master          
-#define DATASET_PATH     "/mirror/uploads/OneDrive_2026-04-06/CSV Files/NUSW-NB15_GT.csv"
 
 // column indices (0-based) 
 #define COL_ATTACK_CAT   2
@@ -88,18 +87,28 @@ static unsigned long checksum_line(const char *line)
 
   // SERIAL BASELINE  (run by rank 0 before the parallel phase)
  
-static void run_serial(const char *path)
+typedef struct {
+    long lines, back, dos, recon;
+    unsigned long checksum;
+    double seconds;
+} Totals;
+
+static int run_serial(const char *path, Totals *out)
 {
     FILE *fp = fopen(path, "r");
-    if (!fp) { fprintf(stderr, "[Serial] Cannot open file.\n"); return; }
+    if (!fp) { fprintf(stderr, "ERROR: Cannot open %s\n", path); return 0; }
 
     char line[MAX_LINE_LEN];
-    long back = 0, dos = 0, recon = 0;
+    long lines = 0, back = 0, dos = 0, recon = 0;
+    unsigned long sum = 0;
     int first = 1;
 
     double t0 = MPI_Wtime();
     while (fgets(line, sizeof(line), fp)) {
         if (first) { first = 0; continue; }    // skip header   
+        line[strcspn(line, "\r\n")] = '\0';
+        lines++;
+        sum += checksum_line(line);
         int t = classify_line(line);
         if (t == ATTACK_BACK)  back++;
         if (t == ATTACK_DOS)   dos++;
@@ -116,6 +125,9 @@ static void run_serial(const char *path)
     printf("  Reconnaissance : %ld\n", recon);
     printf("  Time           : %.4f seconds\n", t1 - t0);
     printf("============================================================\n\n");
+
+    *out = (Totals){ lines, back, dos, recon, sum, t1 - t0 };
+    return 1;
 }
 
  
@@ -129,13 +141,18 @@ int main(int argc, char **argv)
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
-     // optional: allow custom file path via argv[1]   
-    const char *filepath = (argc > 1) ? argv[1] : DATASET_PATH;
+    if (argc != 2) {
+        if (rank == 0) fprintf(stderr, "Usage: mpirun -np <N> ./log_analysis <UNSW-NB15_GT.csv>\n");
+        MPI_Finalize();
+        return 1;
+    }
+    const char *filepath = argv[1];
 
     // Step 0: Serial baseline (rank 0 only) 
+    Totals serial = {0};
     if (rank == 0) {
         printf("\nRunning serial baseline first...\n");
-        run_serial(filepath);
+        if (!run_serial(filepath, &serial)) MPI_Abort(MPI_COMM_WORLD, 1);
         printf("Now starting parallel analysis with %d process(es)...\n\n", size);
     }
     MPI_Barrier(MPI_COMM_WORLD);    // ensure serial output finishes first   
@@ -258,14 +275,21 @@ int main(int argc, char **argv)
          // collect suspicious IPs   
         if (type != ATTACK_NONE && local_ip_count < MAX_SUSPICIOUS) {
             char ip[MAX_IP_LEN];
-            if (get_field(line, COL_SRC_IP, ip, sizeof(ip)) && strlen(ip) > 2)
-                strncpy(local_ips[local_ip_count++], ip, MAX_IP_LEN - 1);
+            if (get_field(line, COL_SRC_IP, ip, sizeof(ip)) && strlen(ip) > 2) {
+                int seen = 0;
+                for (int k = 0; k < local_ip_count && !seen; k++)
+                    seen = strcmp(local_ips[k], ip) == 0;
+                if (!seen)
+                    snprintf(local_ips[local_ip_count++], MAX_IP_LEN, "%s", ip);
+            }
         }
 
          // checksum contribution   
         local_checksum += checksum_line(line);
     }
 
+    if (local_ip_count == MAX_SUSPICIOUS)
+        printf("[Rank %d] WARNING: IP list is full, some addresses may be missing\n", rank);
     printf("[Rank %d] Local findings — Backdoor:%ld  DoS:%ld  Recon:%ld\n",
            rank, local_back, local_dos, local_recon);
 
@@ -338,7 +362,7 @@ int main(int argc, char **argv)
 
         //Step 9: Master deduplicates IPs, then MPI_Bcast result
           
-    char final_ips[MAX_TOTAL_IPS][MAX_IP_LEN];
+    static char final_ips[MAX_TOTAL_IPS][MAX_IP_LEN];
     int  final_ip_count = 0;
 
     if (rank == 0) {
@@ -351,7 +375,7 @@ int main(int argc, char **argv)
                 if (strcmp(final_ips[j], candidate) == 0) { found = 1; break; }
             }
             if (!found && final_ip_count < MAX_TOTAL_IPS)
-                strncpy(final_ips[final_ip_count++], candidate, MAX_IP_LEN - 1);
+                snprintf(final_ips[final_ip_count++], MAX_IP_LEN, "%s", candidate);
         }
         printf("\n[Master] Unique suspicious IPs after deduplication: %d\n", final_ip_count);
     }
@@ -366,6 +390,7 @@ int main(int argc, char **argv)
         //Step 10: Timing & final report (master only)
           
     double parallel_end = MPI_Wtime();
+    int valid = 1;
 
     if (rank == 0) {
         double parallel_time = parallel_end - parallel_start;
@@ -392,11 +417,13 @@ int main(int argc, char **argv)
             printf("    [%d] %s\n", i+1, final_ips[i]);
         printf("\n");
 
-         // Checksum validation message   
-        if (global_checksum > 0)
-            printf("[Validation] Checksum OK — all log segments processed correctly.\n\n");
-        else
-            printf("[Validation] WARNING: Checksum is zero — possible data issue!\n\n");
+         // Compare every total with the serial run over the same file   
+        valid = total_lines == serial.lines && global_back == serial.back &&
+                global_dos == serial.dos && global_recon == serial.recon &&
+                global_checksum == serial.checksum;
+        printf("[Validation] Parallel totals and checksum %s the serial run.\n",
+               valid ? "MATCH" : "DO NOT MATCH");
+        printf("[Timing] serial / parallel = %.2f\n\n", serial.seconds / parallel_time);
     }
 
         //Cleanup
@@ -418,5 +445,5 @@ int main(int argc, char **argv)
     free(disp_bytes);
 
     MPI_Finalize();
-    return 0;
+    return valid ? 0 : 2;
 }
